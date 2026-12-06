@@ -99,48 +99,51 @@ with base as (
     and code_level > 0
     and amount_per_capita is not null
 ),
+district_stats as (
+  select b.ref_year,
+         b.view_kind,
+         b.statement,
+         coalesce(b.function_code, '') as fn_key,
+         coalesce(b.account_code, '') as acc_key,
+         b.side,
+         b.code_level,
+         count(*) as district_peer_count,
+         round((percentile_cont(0.5) within group (order by b.amount_per_capita))::numeric, 2) as district_median_pc
+  from base b
+  group by b.ref_year, b.view_kind, b.statement,
+           coalesce(b.function_code, ''), coalesce(b.account_code, ''),
+           b.side, b.code_level
+),
+band_stats as (
+  select b.ref_year,
+         b.population_band,
+         b.view_kind,
+         b.statement,
+         coalesce(b.function_code, '') as fn_key,
+         coalesce(b.account_code, '') as acc_key,
+         b.side,
+         b.code_level,
+         count(*) as band_peer_count,
+         round((percentile_cont(0.25) within group (order by b.amount_per_capita))::numeric, 2) as band_p25_pc,
+         round((percentile_cont(0.5) within group (order by b.amount_per_capita))::numeric, 2) as band_median_pc,
+         round((percentile_cont(0.75) within group (order by b.amount_per_capita))::numeric, 2) as band_p75_pc,
+         min(b.amount_per_capita) as band_min_pc,
+         max(b.amount_per_capita) as band_max_pc
+  from base b
+  group by b.ref_year, b.population_band, b.view_kind, b.statement,
+           coalesce(b.function_code, ''), coalesce(b.account_code, ''),
+           b.side, b.code_level
+),
 stats as (
   select b.*,
-         count(*) over (
-           partition by b.ref_year, b.view_kind, b.statement,
-                        coalesce(b.function_code, ''), coalesce(b.account_code, ''),
-                        b.side, b.code_level
-         ) as district_peer_count,
-         round((percentile_cont(0.5) within group (order by b.amount_per_capita) over (
-           partition by b.ref_year, b.view_kind, b.statement,
-                        coalesce(b.function_code, ''), coalesce(b.account_code, ''),
-                        b.side, b.code_level
-         ))::numeric, 2) as district_median_pc,
-         count(*) over (
-           partition by b.ref_year, b.population_band, b.view_kind, b.statement,
-                        coalesce(b.function_code, ''), coalesce(b.account_code, ''),
-                        b.side, b.code_level
-         ) as band_peer_count,
-         round((percentile_cont(0.25) within group (order by b.amount_per_capita) over (
-           partition by b.ref_year, b.population_band, b.view_kind, b.statement,
-                        coalesce(b.function_code, ''), coalesce(b.account_code, ''),
-                        b.side, b.code_level
-         ))::numeric, 2) as band_p25_pc,
-         round((percentile_cont(0.5) within group (order by b.amount_per_capita) over (
-           partition by b.ref_year, b.population_band, b.view_kind, b.statement,
-                        coalesce(b.function_code, ''), coalesce(b.account_code, ''),
-                        b.side, b.code_level
-         ))::numeric, 2) as band_median_pc,
-         round((percentile_cont(0.75) within group (order by b.amount_per_capita) over (
-           partition by b.ref_year, b.population_band, b.view_kind, b.statement,
-                        coalesce(b.function_code, ''), coalesce(b.account_code, ''),
-                        b.side, b.code_level
-         ))::numeric, 2) as band_p75_pc,
-         min(b.amount_per_capita) over (
-           partition by b.ref_year, b.population_band, b.view_kind, b.statement,
-                        coalesce(b.function_code, ''), coalesce(b.account_code, ''),
-                        b.side, b.code_level
-         ) as band_min_pc,
-         max(b.amount_per_capita) over (
-           partition by b.ref_year, b.population_band, b.view_kind, b.statement,
-                        coalesce(b.function_code, ''), coalesce(b.account_code, ''),
-                        b.side, b.code_level
-         ) as band_max_pc,
+         ds.district_peer_count,
+         ds.district_median_pc,
+         bs.band_peer_count,
+         bs.band_p25_pc,
+         bs.band_median_pc,
+         bs.band_p75_pc,
+         bs.band_min_pc,
+         bs.band_max_pc,
          dense_rank() over (
            partition by b.ref_year, b.population_band, b.view_kind, b.statement,
                         coalesce(b.function_code, ''), coalesce(b.account_code, ''),
@@ -148,6 +151,23 @@ stats as (
            order by b.amount_per_capita desc
          ) as rank_in_band_desc
   from base b
+  join district_stats ds
+    on ds.ref_year = b.ref_year
+   and ds.view_kind = b.view_kind
+   and ds.statement = b.statement
+   and ds.fn_key = coalesce(b.function_code, '')
+   and ds.acc_key = coalesce(b.account_code, '')
+   and ds.side = b.side
+   and ds.code_level = b.code_level
+  join band_stats bs
+    on bs.ref_year = b.ref_year
+   and bs.population_band = b.population_band
+   and bs.view_kind = b.view_kind
+   and bs.statement = b.statement
+   and bs.fn_key = coalesce(b.function_code, '')
+   and bs.acc_key = coalesce(b.account_code, '')
+   and bs.side = b.side
+   and bs.code_level = b.code_level
 )
 select s.ust_code,
        s.municipality_slug,
