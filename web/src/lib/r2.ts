@@ -52,7 +52,7 @@ export async function uploadPdfToR2(
 export async function getPresignedPdfUrl(
   r2Key: string,
   expiresInSeconds: number = 900
-): Promise<string> {
+): Promise<string | null> {
   // Guardrail quota R2 (operazioni Class B): oltre il tetto giornaliero non si firma
   const guard = consume("r2_presign", "console-curatore");
   if (!guard.ok) {
@@ -60,8 +60,8 @@ export async function getPresignedPdfUrl(
   }
   const s3 = getS3Client();
   if (!s3) {
-    // In assenza di credenziali R2 (ambiente dev locale offline), restituisce un URL fittizio o locale
-    return `/api/mock-pdf?key=${encodeURIComponent(r2Key)}`;
+    // R2 non configurato in ambiente locale/offline: il viewer attiva la vista geometrica BBOX senza 404
+    return null;
   }
 
   const command = new GetObjectCommand({

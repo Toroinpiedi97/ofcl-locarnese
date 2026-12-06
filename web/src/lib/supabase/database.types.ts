@@ -683,6 +683,73 @@ export type Database = {
           budget_origin_url: string | null;
         };
       };
+      ledger_normalized: {
+        Row: {
+          id: number;
+          version_id: string;
+          entity_id: string;
+          ust_code: number;
+          municipality_slug: string;
+          municipality_name: string;
+          circle: string;
+          statement: string;
+          view_kind: string;
+          function_code: string | null;
+          function_label: string | null;
+          account_code: string | null;
+          account_label: string | null;
+          detail_code: string | null;
+          canonical_label: string | null;
+          label_raw: string | null;
+          code_level: number;
+          column_role: string;
+          ref_year: number;
+          value_kind: "ACTUAL" | "BUDGET" | "PLAN";
+          side: string;
+          amount_chf: number;
+          amount_raw: string | null;
+          population_used: number | null;
+          population_year: number | null;
+          population_band: string;
+          amount_per_capita: number | null;
+          has_aap_entity: boolean;
+          has_ae_entity: boolean;
+          perimeter_note: string | null;
+          page: number;
+          bbox: number[] | null;
+          doc_type: string | null;
+          mm_number: string | null;
+          origin_url: string | null;
+        };
+      };
+      connector_status: {
+        Row: {
+          ust_code: number;
+          municipality_slug: string;
+          municipality_name: string;
+          total_documents: number;
+          total_versions: number;
+          published_versions: number;
+          pending_versions: number;
+          last_fetched_at: string | null;
+          last_run_id: string | null;
+          last_run_started_at: string | null;
+          last_run_finished_at: string | null;
+          last_run_status: string;
+          last_run_git_sha: string | null;
+        };
+      };
+      public_changelog: {
+        Row: {
+          id: number;
+          action: "PUBLISH" | "UNPUBLISH" | "CORRECT_VALUE";
+          target_table: string;
+          target_id: string;
+          reason: string;
+          at: string;
+          summary_label: string;
+        };
+      };
     };
   };
 };

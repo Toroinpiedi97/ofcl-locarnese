@@ -132,14 +132,63 @@ export async function POST(req: NextRequest) {
       console.warn("[Civic Ticket DB Offline Fallback]", dbErr.message);
     }
 
-    // 7. Notifica Server-Side al Curatore Responsabile
+    // 7. Notifica Email Server-Side al Curatore Responsabile (Resend REST API nativa, zero dipendenze extra)
     // L'indirizzo email di destinazione NON viene mai esposto nel bundle client del browser
     const recipientEmail =
       process.env.FEEDBACK_RECIPIENT_EMAIL || "curatore@ofcl.ch";
+    const resendApiKey = process.env.RESEND_API_KEY;
+    const fromEmail =
+      process.env.FEEDBACK_FROM_EMAIL || "OFCL Civic Tickets <onboarding@resend.dev>";
 
-    console.info(
-      `[CIVIC TICKET CREATED] Dest: ${recipientEmail} | UST: ${ust_code || "N/A"} | Path: ${page_path} | Msg: ${cleanMessage.slice(0, 60)}...`
-    );
+    if (resendApiKey) {
+      try {
+        const subject = `[OFCL Ticket] Segnalazione ${ust_code ? `UST ${ust_code}` : "Distretto"} · ${page_path}`;
+        const textBody = [
+          "Nuova segnalazione civica ricevuta dal portale OFCL.",
+          `Pagina: ${page_path}`,
+          `Codice UST: ${ust_code ?? "N/A"}`,
+          `Metrica indicata: ${target_metric || "N/A"}`,
+          `Email segnalante (facoltativa): ${reporter_email || "Anonimo"}`,
+          "",
+          "Messaggio:",
+          cleanMessage,
+        ].join("\n");
+
+        const mailRes = await fetch("https://api.resend.com/emails", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${resendApiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            from: fromEmail,
+            to: [recipientEmail],
+            subject,
+            text: textBody,
+            reply_to:
+              reporter_email && reporter_email.trim().length > 0
+                ? reporter_email.trim()
+                : undefined,
+          }),
+        });
+
+        if (!mailRes.ok) {
+          const errText = await mailRes.text().catch(() => "");
+          console.warn(
+            `[Civic Ticket Email Warning] HTTP ${mailRes.status}: ${errText.slice(0, 160)}`
+          );
+        }
+      } catch (mailErr: unknown) {
+        console.warn(
+          "[Civic Ticket Email Fallback]",
+          mailErr instanceof Error ? mailErr.message : "Errore invio email"
+        );
+      }
+    } else {
+      console.info(
+        `[CIVIC TICKET CREATED] Dest: ${recipientEmail} | UST: ${ust_code || "N/A"} | Path: ${page_path} | Msg: ${cleanMessage.slice(0, 60)}...`
+      );
+    }
 
     return NextResponse.json(
       {
@@ -149,7 +198,7 @@ export async function POST(req: NextRequest) {
       },
       { status: 200 }
     );
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error("[POST /api/feedback Error]", err);
     return NextResponse.json(
       { success: false, message: "Errore interno durante l'invio della segnalazione." },

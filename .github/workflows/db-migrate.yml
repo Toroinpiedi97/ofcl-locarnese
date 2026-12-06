@@ -11,16 +11,16 @@ on:
 
 jobs:
   migrate-and-verify:
-    name: Apply 0005-0006 & Verify RLS (pgTAP)
+    name: Apply 0005-0007 & Verify RLS (pgTAP)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
 
       # Step 1 NON NEGOZIABILE: Guardrail C-01 (Isolamento Totale Corfin)
       - name: Guardrail C-01 · Verifica Isolamento Codice e Target DB
@@ -33,6 +33,37 @@ jobs:
           fi
           node scripts/check-not-corfin.mjs
 
+      # Step 2: Verifica pre-volo DNS IPv4 (diagnostica esplicita per Supabase Session Pooler)
+      - name: Pre-flight DNS IPv4 Check (Supabase Pooler)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python3 - <<'PY'
+          import os, socket, sys
+          from urllib.parse import urlparse
+
+          db_url = os.environ["DATABASE_URL"]
+          parsed = urlparse(db_url)
+          host = parsed.hostname
+          port = parsed.port or 5432
+          if not host:
+              print("::error::DATABASE_URL non contiene un hostname valido.")
+              sys.exit(1)
+          try:
+              infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+              print(f"[OK] Host DB '{host}:{port}' risolto su IPv4 ({infos[0][4][0]}).")
+          except socket.gaierror as exc:
+              if host.startswith("db.") and host.endswith(".supabase.co"):
+                  print(
+                      f"::error::DATABASE_URL usa l'host diretto IPv6-only '{host}' ({exc}). "
+                      "Aggiorna il secret DATABASE_URL con la stringa Session Pooler IPv4 "
+                      "(porta 5432, *.pooler.supabase.com) dalla dashboard Supabase di ofcl-prod."
+                  )
+              else:
+                  print(f"::error::Host DB '{host}' non risolubile su IPv4: {exc}")
+              sys.exit(1)
+          PY
+
       - name: Ensure PostgreSQL Client (psql)
         run: |
           if ! command -v psql >/dev/null 2>&1; then
@@ -40,12 +71,13 @@ jobs:
             sudo apt-get install -y postgresql-client
           fi
 
-      - name: Apply Idempotent Migrations (0005 & 0006)
+      - name: Apply Idempotent Migrations (0005, 0006 & 0007)
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261114000005_ledger_normalization_and_outliers.sql
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261115000006_social_post_drafts.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261206000007_live_status_and_changelog_views.sql
 
       - name: Verify Schema & RLS Negative Suite (pgTAP)
         if: ${{ inputs.run_pgtap }}

@@ -21,8 +21,10 @@ import {
 import {
   saveLedgerCorrectionAction,
   approveAndPublishAction,
+  unpublishVersionAction,
   togglePiiAction,
 } from "./actions";
+import { centsToChf, recalculateMca2Checks, toCentsExact } from "@/lib/mca2-recalc";
 
 export interface CellItem {
   id: string;
@@ -52,7 +54,7 @@ export interface SplitViewProps {
   mmNumber: string;
   year: number;
   status: "NEEDS_REVIEW" | "VALIDATED" | "APPROVED" | "PUBLISHED";
-  pdfUrl: string;
+  pdfUrl: string | null;
   documentId: string;
   initialCells: CellItem[];
   checks: ValidationItem[];
@@ -74,6 +76,7 @@ export default function SplitViewCurator({
   const router = useRouter();
 
   const [cells, setCells] = useState<CellItem[]>(initialCells);
+  const [validationChecks, setValidationChecks] = useState<ValidationItem[]>(checks);
   const [activeCellIndex, setActiveCellIndex] = useState(0);
   const [activePage, setActivePage] = useState(cells[0]?.page || 1);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -171,9 +174,36 @@ export default function SplitViewCurator({
 
     if (res.success) {
       setFeedbackMsg({ text: res.message, type: "ok" });
-      setCells((prev) =>
-        prev.map((c) => (c.id === editingId ? { ...c, amount_chf: editAmount, status: "VALIDATED" } : c))
+      const parsedCents = toCentsExact(editAmount);
+      const formattedAmount =
+        parsedCents !== null ? centsToChf(parsedCents).toFixed(2) : editAmount;
+      const nextCells: CellItem[] = cells.map((c) =>
+        c.id === editingId ? { ...c, amount_chf: formattedAmount, status: "VALIDATED" } : c
       );
+      setCells(nextCells);
+
+      const recomputed =
+        res.checks && res.checks.length > 0
+          ? res.checks
+          : recalculateMca2Checks(
+              nextCells.map((c) => ({ metric_key: c.metric_key, amount_chf: c.amount_chf }))
+            );
+
+      if (recomputed.length > 0) {
+        setValidationChecks((prev) => {
+          const byCode = new Map(prev.map((item) => [item.code, item]));
+          for (const chk of recomputed) {
+            byCode.set(chk.code, {
+              code: chk.code,
+              passed: chk.passed,
+              message: chk.message,
+              severity: chk.severity,
+            });
+          }
+          return Array.from(byCode.values()).sort((a, b) => a.code.localeCompare(b.code));
+        });
+      }
+
       setEditingId(null);
       setEditReason("");
     } else {
@@ -185,6 +215,23 @@ export default function SplitViewCurator({
     if (!confirm("Confermi l'approvazione e la pubblicazione del fascicolo sul portale pubblico OFCL?")) return;
     setSubmitting(true);
     const res = await approveAndPublishAction(versionId);
+    setSubmitting(false);
+    if (res.success) {
+      setFeedbackMsg({ text: res.message, type: "ok" });
+      router.push("/admin/queue");
+    } else {
+      setFeedbackMsg({ text: res.message, type: "err" });
+    }
+  }
+
+  async function handleUnpublish() {
+    const reason = prompt(
+      "Inserisci la motivazione per la sospensione cautelativa (24h Notice & Take-Down, min 10 car.):"
+    );
+    if (!reason || reason.trim().length < 10) return;
+
+    setSubmitting(true);
+    const res = await unpublishVersionAction(versionId, reason);
     setSubmitting(false);
     if (res.success) {
       setFeedbackMsg({ text: res.message, type: "ok" });
@@ -235,7 +282,7 @@ export default function SplitViewCurator({
               </span>
             </div>
             <div className="text-[11px] text-slate-400 flex items-center gap-2 mt-0.5">
-              <span>Quadrature: {checks.filter((c) => c.passed).length}/{checks.length} OK</span>
+              <span>Quadrature: {validationChecks.filter((c) => c.passed).length}/{validationChecks.length} OK</span>
               <span>·</span>
               <span className="text-cyan-400">Cella attiva: {activeCell?.label || "Nessuna"}</span>
             </div>
@@ -256,6 +303,18 @@ export default function SplitViewCurator({
             <ShieldAlert className="w-3.5 h-3.5" />
             <span>{containsPii ? "PII Rilevati [P]" : "Segna PII [P]"}</span>
           </button>
+
+          {status === "PUBLISHED" && (
+            <button
+              onClick={handleUnpublish}
+              disabled={submitting}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-900/70 hover:bg-rose-800 text-rose-100 border border-rose-500/40 flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer"
+              title="Sospensione cautelativa 24h (UNPUBLISH tracciato in audit)"
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+              <span>Sospendi (24h)</span>
+            </button>
+          )}
 
           <button
             onClick={handleApprove}
@@ -360,27 +419,52 @@ export default function SplitViewCurator({
               >
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
-              <a
-                href={`${pdfUrl}#page=${activePage}`}
-                target="_blank"
-                rel="noreferrer"
-                className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white ml-2"
-                title="Apri PDF in Nuova Tab"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
+              {pdfUrl && (
+                <a
+                  href={`${pdfUrl}#page=${activePage}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white ml-2"
+                  title="Apri PDF in Nuova Tab"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
             </div>
           </div>
 
           {/* PDF Viewer Frame / SVG BBOX Canvas */}
           <div className="flex-1 bg-slate-950 p-3 overflow-auto flex items-center justify-center relative">
             {viewMode === "native" ? (
-              <iframe
-                key={`pdf-page-${activePage}-${zoomLevel}`}
-                src={`${pdfUrl}#page=${activePage}&zoom=${zoomLevel}`}
-                className="w-full h-full rounded border border-slate-800 bg-white"
-                title="PDF Originale"
-              />
+              pdfUrl ? (
+                <iframe
+                  key={`pdf-page-${activePage}-${zoomLevel}`}
+                  src={`${pdfUrl}#page=${activePage}&zoom=${zoomLevel}`}
+                  className="w-full h-full rounded border border-slate-800 bg-white"
+                  title="PDF Originale"
+                />
+              ) : (
+                <div className="max-w-md p-6 rounded-xl bg-slate-900 border border-slate-800 text-center space-y-3">
+                  <FileText className="w-8 h-8 text-cyan-400 mx-auto" />
+                  <h3 className="text-sm font-bold text-white">
+                    Archivio PDF Cloudflare R2 non configurato in locale
+                  </h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Per visualizzare il PDF originale firmato (Presigned URL 15 min) configura{" "}
+                    <code className="font-mono text-slate-200">R2_ACCOUNT_ID</code>,{" "}
+                    <code className="font-mono text-slate-200">R2_ACCESS_KEY_ID</code> e{" "}
+                    <code className="font-mono text-slate-200">R2_SECRET_ACCESS_KEY</code>.
+                    In modalità locale usa la vista geometrica BBOX.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode("bbox")}
+                    className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Passa a Vista Geometrica BBOX
+                  </button>
+                </div>
+              )
             ) : (
               <div
                 className="relative bg-slate-900/60 p-4 rounded-xl border border-slate-800 shadow-2xl flex items-center justify-center max-w-full max-h-full overflow-auto"
@@ -660,7 +744,7 @@ export default function SplitViewCurator({
               <span>Verifiche Contabili MCA2 (V01-V12)</span>
             </div>
             <div className="grid grid-cols-2 gap-2 text-xs">
-              {checks.map((c) => (
+              {validationChecks.map((c) => (
                 <div
                   key={c.code}
                   className={`p-2 rounded border flex items-start gap-2 ${

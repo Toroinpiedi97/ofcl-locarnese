@@ -63,7 +63,23 @@ test.describe("Fase 6: Open Data, Feed RSS e REST API Pubblica v1", () => {
     expect(bodyCred.data.length).toBeGreaterThanOrEqual(1);
     expect(bodyCred.data[0].is_overrun).toBe(true);
 
-    // 4. GET /api/v1/openapi.json
+    // 4. GET /api/v1/riassunto?comune=5096&anno=2025 vs ?anno=2023
+    const resRias2025 = await request.get("/api/v1/riassunto?comune=5096&anno=2025");
+    expect(resRias2025.status()).toBe(200);
+    const bodyRias2025 = await resRias2025.json();
+    expect(bodyRias2025.data.length).toBe(1);
+    expect(bodyRias2025.data[0].fiscal_year).toBe(2025);
+    expect(bodyRias2025.data[0].data_availability).toBe("AVAILABLE");
+
+    const resRias2023 = await request.get("/api/v1/riassunto?comune=5096&anno=2023");
+    expect(resRias2023.status()).toBe(200);
+    const bodyRias2023 = await resRias2023.json();
+    expect(bodyRias2023.data.length).toBe(1);
+    expect(bodyRias2023.data[0].fiscal_year).toBe(2023);
+    expect(bodyRias2023.data[0].data_availability).toBe("NOT_AVAILABLE");
+    expect(bodyRias2023.data[0].conto_economico.risultato_ordinario_chf).toBeNull();
+
+    // 5. GET /api/v1/openapi.json
     const resOpenApi = await request.get("/api/v1/openapi.json");
     expect(resOpenApi.status()).toBe(200);
     const openapi = await resOpenApi.json();

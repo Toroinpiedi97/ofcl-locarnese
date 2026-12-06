@@ -110,3 +110,41 @@ def list_r2_bucket_objects(prefix: str = "pdf/") -> list[dict[str, Any]]:
         }
         for obj in contents
     ]
+
+
+def download_pdf_from_r2(storage_key: str, dest_path: Path) -> Path:
+    """Scarica un PDF da Cloudflare R2 verso il percorso locale indicato."""
+    client, bucket = get_r2_client()
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    client.download_file(bucket, storage_key, str(dest_path))
+    return dest_path
+
+
+def upload_opendata_dir_to_r2(local_dir: Path, prefix: str = "opendata/latest") -> list[str]:
+    """Carica tutti i file del pacchetto Open Data su Cloudflare R2 sotto il prefisso indicato."""
+    if not local_dir.exists() or not local_dir.is_dir():
+        raise FileNotFoundError(f"Directory Open Data non trovata: {local_dir}")
+
+    client, bucket = get_r2_client()
+    clean_prefix = prefix.strip("/")
+    content_types = {
+        ".json": "application/json; charset=utf-8",
+        ".csv": "text/csv; charset=utf-8",
+        ".parquet": "application/octet-stream",
+        ".zip": "application/zip",
+    }
+    uploaded_keys: list[str] = []
+    for file_path in sorted(p for p in local_dir.rglob("*") if p.is_file()):
+        rel = file_path.relative_to(local_dir).as_posix()
+        key = f"{clean_prefix}/{rel}"
+        ctype = content_types.get(file_path.suffix.lower(), "application/octet-stream")
+        with open(file_path, "rb") as f:
+            client.upload_fileobj(
+                f,
+                bucket,
+                key,
+                ExtraArgs={"ContentType": ctype},
+            )
+        uploaded_keys.append(key)
+    return uploaded_keys
+

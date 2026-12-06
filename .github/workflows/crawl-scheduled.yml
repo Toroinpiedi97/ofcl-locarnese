@@ -5,6 +5,17 @@ on:
     # Esecuzione automatica ogni lunedì alle 03:00 UTC (04:00 CET)
     - cron: '0 3 * * 1'
   workflow_dispatch:
+    inputs:
+      max_docs:
+        description: "Numero massimo di documenti per fonte"
+        required: false
+        default: "20"
+        type: string
+      process_limit:
+        description: "Numero massimo di PDF DOWNLOADED da processare (classify+extract+validate)"
+        required: false
+        default: "25"
+        type: string
 
 jobs:
   scheduled-crawl:
@@ -15,19 +26,48 @@ jobs:
       SITE_URL: ${{ secrets.SITE_URL }}
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
 
       # Step 1 NON NEGOZIABILE: Guardrail C-01 (Isolamento Totale Corfin)
       - name: Guardrail C-01 · Verifica Isolamento Assoluto da Corfin
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: node scripts/check-not-corfin.mjs
 
+      # Step 2: Pre-flight DNS IPv4 Check (evita crawl da 39 min con salvataggio DB rotto)
+      - name: Pre-flight DNS IPv4 Check (Supabase Pooler)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::DATABASE_URL secret non configurata."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, socket, sys
+          from urllib.parse import urlparse
+
+          parsed = urlparse(os.environ["DATABASE_URL"])
+          host = parsed.hostname
+          port = parsed.port or 5432
+          try:
+              infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+              print(f"[OK] Host DB '{host}:{port}' risolto su IPv4 ({infos[0][4][0]}).")
+          except socket.gaierror as exc:
+              print(
+                  f"::error::DATABASE_URL host '{host}' non risolve su IPv4 ({exc}). "
+                  "Passare alla stringa Supabase Session Pooler (porta 5432, *.pooler.supabase.com)."
+              )
+              sys.exit(1)
+          PY
+
       - name: Setup uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10
         with:
           enable-cache: true
 
@@ -38,8 +78,16 @@ jobs:
         run: uv sync --all-extras
         working-directory: pipeline
 
-      - name: Scansione Cortese 19 Portali Comunali (Crawl v2)
-        run: uv run ofcl crawl --ust all --max-docs 20 --concurrency 6 --max-pages 3
+      - name: Restore Crawl State Cache (Evita re-download 721 MB settimanali)
+        uses: actions/cache@v6
+        with:
+          path: data/crawl_state.json
+          key: ofcl-crawl-state-${{ github.run_id }}
+          restore-keys: |
+            ofcl-crawl-state-
+
+      - name: Scansione Cortese 19 Portali Comunali (Crawl v2 + Strict DB)
+        run: uv run ofcl crawl --ust all --max-docs "${{ inputs.max_docs || '20' }}" --concurrency 6 --max-pages 3 --strict-db
         working-directory: pipeline
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -48,9 +96,38 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
 
-      - name: Generazione Pacchetti Open Data Frictionless
-        run: uv run ofcl export-opendata --out-dir ../web/public/data/opendata
+      - name: Estrazione & Validazione MCA2 Batch (NEEDS_REVIEW/VALIDATED, mai auto-PUBLISH)
+        run: uv run ofcl process-pending --limit "${{ inputs.process_limit || '25' }}" --strict-db
         working-directory: pipeline
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+
+      - name: Generazione Spunti Social S05-S10 (core.social_post_draft)
+        run: uv run ofcl insights --db --strict-db --year 2026
+        working-directory: pipeline
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+      - name: Generazione & Upload Open Data Frictionless su Cloudflare R2
+        run: uv run ofcl export-opendata --out-dir ../web/public/data/opendata --upload-r2 --r2-prefix opendata/latest
+        working-directory: pipeline
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+
+      - name: Archiviazione Artifact Open Data Frictionless
+        uses: actions/upload-artifact@v7
+        with:
+          name: opendata-latest-${{ github.run_number }}
+          path: web/public/data/opendata
+          retention-days: 30
 
       - name: Trigger Webhook Revalidation
         if: env.REVALIDATE_SECRET != '' && env.SITE_URL != ''

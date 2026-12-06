@@ -4,7 +4,7 @@
 -- ==============================================================================
 
 begin;
-select plan(16);
+select plan(20);
 
 -- 1. Verifica che RLS sia abilitata su tutte le tabelle critiche
 select tables_are(
@@ -34,6 +34,13 @@ select throws_ok(
   '42501',
   null,
   'anon non può accedere a raw.document'
+);
+
+select throws_ok(
+  'SELECT count(*) FROM raw.pipeline_run',
+  '42501',
+  null,
+  'anon non può accedere direttamente a raw.pipeline_run'
 );
 
 select throws_ok(
@@ -106,6 +113,23 @@ select lives_ok(
 select lives_ok(
   'SELECT count(*) FROM api.budget_vs_actual_divergences',
   'anon può consultare la vista api.budget_vs_actual_divergences'
+);
+
+select lives_ok(
+  'SELECT count(*) FROM api.connector_status',
+  'anon può consultare la vista api.connector_status'
+);
+
+select lives_ok(
+  'SELECT count(*) FROM api.public_changelog',
+  'anon può consultare la vista api.public_changelog'
+);
+
+select throws_ok(
+  'SELECT actor FROM api.public_changelog LIMIT 1',
+  '42703',
+  null,
+  'api.public_changelog non deve esporre la colonna actor (tutela nLPD)'
 );
 
 select * from finish();

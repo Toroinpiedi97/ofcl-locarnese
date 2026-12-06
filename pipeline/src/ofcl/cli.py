@@ -11,14 +11,18 @@ import argparse
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import sys
+import tempfile
 import uuid
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
+from ofcl.classify.classifier import inspect_and_classify_pdf
 from ofcl.export.datapackage_builder import build_opendata_package
 from ofcl.extract.layout_loader import LayoutConfigError
 from ofcl.extract.pdf_inspector import inspect_pdf
@@ -29,6 +33,7 @@ from ofcl.fetch.state_store import CrawlStateStore, HttpDiskCache
 from ofcl.insights import detect_all_social_insights, polish_candidate_with_llm
 from ofcl.load.postgres_loader import PostgresLoader
 from ofcl.seed_ref import enforce_corfin_guardrail
+from ofcl.storage.r2 import download_pdf_from_r2, upload_opendata_dir_to_r2
 from ofcl.validate.mca2_engine import CreditRowInput, ValidationContext, validate_mca2_document
 
 
@@ -59,11 +64,47 @@ def get_git_sha() -> str:
         return "local-dev"
 
 
-def save_pipeline_run_to_db(stage: str, git_sha: str, report: dict[str, Any]) -> str | None:
+def check_db_connectivity_hint(db_url: str) -> str | None:
+    """Verifica se l'host di DATABASE_URL risolve su IPv4/IPv6 e fornisce un hint diagnostico."""
+    parsed = urlparse(db_url)
+    host = parsed.hostname
+    port = parsed.port or 5432
+    if not host:
+        return "DATABASE_URL non contiene un hostname valido."
+    try:
+        socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        return None
+    except socket.gaierror as exc:
+        if host.startswith("db.") and host.endswith(".supabase.co"):
+            return (
+                f"Host diretto Supabase '{host}' non risolvibile ({exc}). "
+                "I runner GitHub Actions sono IPv4-only: aggiorna il secret DATABASE_URL "
+                "usando la stringa Session Pooler IPv4 (porta 5432, *.pooler.supabase.com) "
+                "dalla dashboard Supabase del progetto ofcl-prod."
+            )
+        return f"Impossibile risolvere l'host PostgreSQL '{host}': {exc}"
+
+
+def save_pipeline_run_to_db(
+    stage: str,
+    git_sha: str,
+    report: dict[str, Any],
+    *,
+    strict: bool = False,
+) -> str | None:
     """Tenta di persistere l'esecuzione in raw.pipeline_run se PostgreSQL è disponibile."""
     enforce_corfin_guardrail()
     db_url = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL")
     if not db_url:
+        if strict:
+            raise RuntimeError("DATABASE_URL mancante con --strict-db attivo.")
+        return None
+
+    dns_hint = check_db_connectivity_hint(db_url)
+    if dns_hint:
+        if strict:
+            raise RuntimeError(dns_hint)
+        print(f"[WARN] Impossibile salvare pipeline_run su DB: {dns_hint}", file=sys.stderr)
         return None
 
     try:
@@ -86,22 +127,37 @@ def save_pipeline_run_to_db(stage: str, git_sha: str, report: dict[str, Any]) ->
                     report.get("started_at"),
                     report.get("finished_at"),
                     status,
-                    json.dumps(report),
+                    json.dumps(report, default=_json_default),
                 ),
             )
             row = cur.fetchone()
             conn.commit()
             return row[0] if row else None
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
+        if strict:
+            raise RuntimeError(f"Errore salvataggio pipeline_run su DB: {exc}") from exc
         print(f"[WARN] Impossibile salvare pipeline_run su DB: {exc}", file=sys.stderr)
         return None
 
 
-def save_crawl_documents_to_db(report: dict[str, Any]) -> tuple[int, int]:
+def save_crawl_documents_to_db(
+    report: dict[str, Any],
+    *,
+    strict: bool = False,
+) -> tuple[int, int]:
     """Salva i documenti e le versioni scoperte in raw.document e raw.document_version."""
     enforce_corfin_guardrail()
     db_url = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL")
     if not db_url:
+        if strict:
+            raise RuntimeError("DATABASE_URL mancante con --strict-db attivo.")
+        return 0, 0
+
+    dns_hint = check_db_connectivity_hint(db_url)
+    if dns_hint:
+        if strict:
+            raise RuntimeError(dns_hint)
+        print(f"[WARN] Errore salvataggio documenti su DB: {dns_hint}", file=sys.stderr)
         return 0, 0
 
     docs_count = 0
@@ -160,7 +216,9 @@ def save_crawl_documents_to_db(report: dict[str, Any]) -> tuple[int, int]:
                         versions_count += 1
 
             conn.commit()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
+        if strict:
+            raise RuntimeError(f"Errore salvataggio documenti su DB: {exc}") from exc
         print(f"[WARN] Errore salvataggio documenti su DB: {exc}", file=sys.stderr)
 
     return docs_count, versions_count
@@ -206,10 +264,21 @@ def cmd_crawl(args: argparse.Namespace) -> int:
             print(f"[ERRORE] Codice UST non valido: {args.ust}", file=sys.stderr)
             return 1
 
+    strict_db = bool(getattr(args, "strict_db", False))
+    if strict_db:
+        db_url = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL")
+        if not db_url:
+            print("[ERRORE] --strict-db richiede DATABASE_URL configurata.", file=sys.stderr)
+            return 1
+        dns_hint = check_db_connectivity_hint(db_url)
+        if dns_hint:
+            print(f"[ERRORE] Pre-check connettività DB fallito: {dns_hint}", file=sys.stderr)
+            return 1
+
     print(
         f"[ofcl crawl] Avvio scansione (UST: {args.ust}, dry_run: {args.dry_run}, "
         f"since: {args.since}, max_docs: {args.max_docs}, concurrency: {args.concurrency}, "
-        f"max_pages: {args.max_pages}, resume: {args.resume})..."
+        f"max_pages: {args.max_pages}, resume: {args.resume}, strict_db: {strict_db})..."
     )
 
     report = asyncio.run(
@@ -222,19 +291,24 @@ def cmd_crawl(args: argparse.Namespace) -> int:
         )
     )
 
-    # Persistenza opzionale in raw.document e raw.document_version
-    docs_saved, versions_saved = save_crawl_documents_to_db(report)
-    if docs_saved > 0 or versions_saved > 0:
-        print(
-            f"[ofcl crawl] DB salvati: {docs_saved} raw.document, {versions_saved} raw.document_version"
-        )
+    # Persistenza in raw.document e raw.document_version
+    try:
+        docs_saved, versions_saved = save_crawl_documents_to_db(report, strict=strict_db)
+        if docs_saved > 0 or versions_saved > 0:
+            print(
+                f"[ofcl crawl] DB salvati: {docs_saved} raw.document, "
+                f"{versions_saved} raw.document_version"
+            )
 
-    # Persistenza opzionale in raw.pipeline_run
-    git_sha = get_git_sha()
-    run_id = save_pipeline_run_to_db("CRAWL", git_sha, report)
-    if run_id:
-        report["db_run_id"] = run_id
-        print(f"[ofcl crawl] Registrato in raw.pipeline_run ID: {run_id}")
+        # Persistenza in raw.pipeline_run
+        git_sha = get_git_sha()
+        run_id = save_pipeline_run_to_db("CRAWL", git_sha, report, strict=strict_db)
+        if run_id:
+            report["db_run_id"] = run_id
+            print(f"[ofcl crawl] Registrato in raw.pipeline_run ID: {run_id}")
+    except RuntimeError as exc:
+        print(f"[ERRORE] {exc}", file=sys.stderr)
+        return 1
 
     # Output report su file o console
     if args.output_json:
@@ -643,6 +717,465 @@ def cmd_export_opendata(args: argparse.Namespace) -> int:
     print(f"--- Generazione Pacchetto Open Data Frictionless in {out_dir} ---")
     res = build_opendata_package(out_dir)
     print(f"[OK] Open Data Package generato con successo: {res}")
+
+    if getattr(args, "upload_r2", False):
+        prefix = getattr(args, "r2_prefix", "opendata/latest")
+        try:
+            keys = upload_opendata_dir_to_r2(out_dir, prefix=prefix)
+            print(f"[OK] Caricati {len(keys)} file Open Data su Cloudflare R2 ({prefix}/)")
+        except Exception as exc:  # noqa: BLE001
+            if getattr(args, "strict_r2", False):
+                print(f"[ERRORE] Upload Open Data su R2 fallito: {exc}", file=sys.stderr)
+                return 1
+            print(f"[WARN] Upload Open Data su R2 saltato: {exc}", file=sys.stderr)
+    return 0
+
+
+def cmd_process_pending(args: argparse.Namespace) -> int:
+    """Classifica, estrae e valida le versioni PDF DOWNLOADED (stato finale: NEEDS_REVIEW o VALIDATED, mai PUBLISHED)."""
+    import pdfplumber
+
+    enforce_corfin_guardrail()
+    strict_db = bool(getattr(args, "strict_db", False))
+    db_url = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL")
+    if not db_url:
+        msg = "DATABASE_URL mancante per 'ofcl process-pending'."
+        if strict_db:
+            print(f"[ERRORE] {msg}", file=sys.stderr)
+            return 1
+        print(f"[WARN] {msg}", file=sys.stderr)
+        return 0
+
+    dns_hint = check_db_connectivity_hint(db_url)
+    if dns_hint:
+        if strict_db:
+            print(f"[ERRORE] {dns_hint}", file=sys.stderr)
+            return 1
+        print(f"[WARN] {dns_hint}", file=sys.stderr)
+        return 0
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    limit = max(1, int(getattr(args, "limit", 25)))
+    repo_root = Path(__file__).resolve().parents[3]
+    raw_dir = repo_root / "data" / "raw_pdfs"
+    loader = PostgresLoader(database_url=db_url)
+
+    processed = 0
+    validated = 0
+    needs_review = 0
+    skipped_pii = 0
+    errors = 0
+
+    with psycopg.connect(db_url, row_factory=dict_row) as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT v.id::text AS version_id,
+                   v.document_id::text AS document_id,
+                   v.sha256,
+                   v.storage_path,
+                   d.ust_code,
+                   d.title_raw,
+                   d.origin_url,
+                   e.id::text AS entity_id
+            FROM raw.document_version v
+            JOIN raw.document d ON d.id = v.document_id
+            JOIN ref.entity e ON e.ust_code = d.ust_code AND e.kind = 'COMUNE'
+            WHERE v.status = 'DOWNLOADED'
+              AND d.contains_personal_data = false
+            ORDER BY v.fetched_at DESC
+            LIMIT %s;
+            """,
+            (limit,),
+        )
+        pending_rows = [dict(r) for r in cur.fetchall()]
+
+    print(f"[ofcl process-pending] Versioni DOWNLOADED trovate: {len(pending_rows)} (limit={limit})")
+    if not pending_rows:
+        return 0
+
+    with tempfile.TemporaryDirectory(prefix="ofcl_pending_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        for row in pending_rows:
+            version_id = str(row["version_id"])
+            document_id = str(row["document_id"])
+            ust_code = int(row["ust_code"])
+            sha256 = str(row["sha256"])
+            storage_path = str(row["storage_path"])
+            entity_id = str(row["entity_id"])
+            local_pdf = raw_dir / str(ust_code) / f"{sha256}.pdf"
+
+            try:
+                if not local_pdf.exists():
+                    local_pdf = tmp_dir / f"{sha256}.pdf"
+                    download_pdf_from_r2(storage_path, local_pdf)
+
+                cls = inspect_and_classify_pdf(
+                    pdf_path=local_pdf,
+                    title=row.get("title_raw") or "",
+                    url=row.get("origin_url") or "",
+                )
+
+                if cls.contains_personal_data:
+                    with psycopg.connect(db_url) as wconn, wconn.cursor() as wcur:
+                        wcur.execute(
+                            "UPDATE raw.document SET contains_personal_data = true WHERE id = %s",
+                            (document_id,),
+                        )
+                        wcur.execute(
+                            "UPDATE raw.document_version SET status = 'REJECTED', pages = %s, has_text_layer = %s WHERE id = %s",
+                            (cls.page_count, cls.has_text_layer, version_id),
+                        )
+                        wconn.commit()
+                    skipped_pii += 1
+                    continue
+
+                db_doc_type_map = {
+                    "PREVENTIVO": "PREVENTIVO",
+                    "CONSUNTIVO": "CONSUNTIVO",
+                    "PIANO_FINANZIARIO": "PIANO_FINANZIARIO",
+                    "CREDITO_OPERA": "CREDITO_INVESTIMENTO",
+                    "CREDITO_INVESTIMENTO": "CREDITO_INVESTIMENTO",
+                    "RAPPORTO_COMMISSIONE": "RAPPORTO_COMMISSIONE",
+                }
+                db_doc_type = db_doc_type_map.get(cls.doc_type, "ALTRO")
+                db_method_map = {
+                    "RULES": "RULES",
+                    "OCR_RULES": "CONTENT",
+                    "CURATOR": "MANUAL",
+                }
+                db_method = db_method_map.get(cls.classified_by, "RULES")
+
+                with psycopg.connect(db_url) as wconn, wconn.cursor() as wcur:
+                    wcur.execute(
+                        """
+                        INSERT INTO core.classification (
+                            version_id, doc_type, fiscal_year, entity_id, mm_number,
+                            budget_stage, layout_family, method, confidence
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (version_id) DO UPDATE SET
+                            doc_type = EXCLUDED.doc_type,
+                            fiscal_year = EXCLUDED.fiscal_year,
+                            entity_id = EXCLUDED.entity_id,
+                            mm_number = EXCLUDED.mm_number,
+                            budget_stage = EXCLUDED.budget_stage,
+                            layout_family = EXCLUDED.layout_family,
+                            method = EXCLUDED.method,
+                            confidence = EXCLUDED.confidence;
+                        """,
+                        (
+                            version_id,
+                            db_doc_type,
+                            cls.fiscal_year,
+                            entity_id,
+                            cls.canonical_mm or cls.mm_number,
+                            cls.budget_stage,
+                            cls.detected_layout_family,
+                            db_method,
+                            cls.confidence,
+                        ),
+                    )
+                    wconn.commit()
+
+                next_status = "NEEDS_REVIEW"
+                if db_doc_type in ("CONSUNTIVO", "PREVENTIVO") and cls.has_text_layer:
+                    inspection = inspect_pdf(local_pdf)
+                    if inspection.has_text_layer and inspection.layout_family != "SCAN_IMAGE":
+                        extractor = TableExtractor(inspection.layout_family)
+                        with pdfplumber.open(local_pdf) as pdf:
+                            rg_pages = inspection.sections.get("lett_a", [])
+                            rg_cells = extractor.extract_riassunto_generale(pdf, rg_pages) if rg_pages else {}
+                            rg_items = (
+                                extractor.extract_riassunto_generale_multicolumn(pdf, rg_pages)
+                                if rg_pages
+                                else []
+                            )
+                            c_pages = inspection.sections.get("lett_c", [])
+                            natura_items = (
+                                extractor.extract_ricapitolazione_natura(pdf, c_pages) if c_pages else []
+                            )
+                            d_pages = inspection.sections.get("lett_d", [])
+                            dicasteri_items = (
+                                extractor.extract_ricapitolazione_dicasteri(pdf, d_pages)
+                                if d_pages
+                                else []
+                            )
+                            ind_pages = inspection.sections.get("lett_o", [])
+                            ind_cells = (
+                                extractor.extract_indicatori_sel(pdf, ind_pages) if ind_pages else {}
+                            )
+                            f_pages = inspection.sections.get("lett_f", [])
+                            cred_items, cred_totals = (
+                                extractor.extract_controllo_crediti(pdf, f_pages) if f_pages else ([], {})
+                            )
+
+                        all_items = rg_items + natura_items + dicasteri_items
+                        if all_items:
+                            loader.save_ledger_items(
+                                version_id=version_id,
+                                entity_id=entity_id,
+                                items=all_items,
+                                base_fiscal_year=cls.fiscal_year,
+                                parser_version=inspection.layout_family.lower(),
+                            )
+                        elif rg_cells:
+                            loader.save_ledger_cells(
+                                version_id=version_id,
+                                entity_id=entity_id,
+                                cells=rg_cells,
+                                statement_year=cls.fiscal_year,
+                            )
+
+                        if cred_items:
+                            loader.save_credits_snapshot(
+                                version_id=version_id,
+                                ust_code=ust_code,
+                                year=cls.fiscal_year,
+                                items=cred_items,
+                                entity_id=entity_id,
+                            )
+
+                        if rg_cells:
+                            zero = Decimal("0.00")
+                            credit_rows = [
+                                CreditRowInput(
+                                    account_code=it.account_code,
+                                    description=it.description,
+                                    voted_credit=it.voted_credit,
+                                    spent_prev=it.spent_prev,
+                                    spent_year=it.spent_year,
+                                    spent_total_declared=it.spent_total,
+                                    remaining_declared=it.remaining_credit,
+                                )
+                                for it in cred_items
+                            ]
+                            natura_spese_2digit = {
+                                it.account_code: it.amount_chf
+                                for it in natura_items
+                                if it.column_role == "CURRENT"
+                                and it.statement == "CE"
+                                and it.side == "SPESA"
+                                and it.account_code
+                                and len(it.account_code) == 2
+                            }
+                            natura_ricavi_2digit = {
+                                it.account_code: it.amount_chf
+                                for it in natura_items
+                                if it.column_role == "CURRENT"
+                                and it.statement == "CE"
+                                and it.side == "RICAVO"
+                                and it.account_code
+                                and len(it.account_code) == 2
+                            }
+                            dicasteri_1digit_spese = {
+                                it.function_code: it.amount_chf
+                                for it in dicasteri_items
+                                if it.column_role == "CURRENT"
+                                and it.statement == "CE"
+                                and it.side == "SPESA"
+                                and it.function_code
+                                and len(it.function_code) == 1
+                            }
+                            dicasteri_1digit_ricavi = {
+                                it.function_code: it.amount_chf
+                                for it in dicasteri_items
+                                if it.column_role == "CURRENT"
+                                and it.statement == "CE"
+                                and it.side == "RICAVO"
+                                and it.function_code
+                                and len(it.function_code) == 1
+                            }
+                            ctx = ValidationContext(
+                                spese_operative=rg_cells.get(
+                                    "spese_operative", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                ricavi_operativi=rg_cells.get(
+                                    "ricavi_operativi", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                risultato_operativo_dichiarato=rg_cells.get(
+                                    "risultato_operativo", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                spese_finanziarie_34=rg_cells.get(
+                                    "spese_finanziarie", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                ricavi_finanziari_44=rg_cells.get(
+                                    "ricavi_finanziari", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                risultato_finanziario_dichiarato=rg_cells.get(
+                                    "risultato_finanziario", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                risultato_ordinario_dichiarato=rg_cells.get(
+                                    "risultato_ordinario", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                risultato_totale_esercizio_dichiarato=rg_cells.get(
+                                    "risultato_totale_esercizio", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                uscite_investimenti_ba_5=rg_cells.get(
+                                    "uscite_investimenti", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                entrate_investimenti_ba_6=rg_cells.get(
+                                    "entrate_investimenti", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                onere_netto_investimenti_dichiarato=rg_cells.get(
+                                    "onere_netto_investimenti", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                autofinanziamento_dichiarato=rg_cells.get(
+                                    "autofinanziamento", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                risultato_finanziamento_dichiarato=rg_cells.get(
+                                    "risultato_globale", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                totale_attivi=rg_cells.get(
+                                    "totale_attivi", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                totale_passivi=rg_cells.get(
+                                    "totale_passivi", ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero)
+                                ).amount_chf
+                                or zero,
+                                credit_rows=credit_rows,
+                                totale_spese_lorde_crediti=cred_totals.get(
+                                    "totale_spese_lorde_esercizio",
+                                    ExtractedCell("", "", 0, (0, 0, 0, 0), "", zero),
+                                ).amount_chf
+                                or zero,
+                                reported_indicators={
+                                    k: v.amount_chf
+                                    for k, v in ind_cells.items()
+                                    if v.amount_chf is not None
+                                },
+                                natura_spese_2digit=natura_spese_2digit,
+                                natura_ricavi_2digit=natura_ricavi_2digit,
+                                dicasteri_1digit_spese=dicasteri_1digit_spese,
+                                dicasteri_1digit_ricavi=dicasteri_1digit_ricavi,
+                            )
+                            checks, _signals = validate_mca2_document(ctx)
+                            blocking_failed = [
+                                c for c in checks if not c.passed and c.severity == "BLOCKING"
+                            ]
+                            next_status = "NEEDS_REVIEW" if blocking_failed else "VALIDATED"
+
+                            with psycopg.connect(db_url) as wconn, wconn.cursor() as wcur:
+                                wcur.execute(
+                                    "DELETE FROM core.validation_result WHERE version_id = %s",
+                                    (version_id,),
+                                )
+                                for chk in checks:
+                                    wcur.execute(
+                                        """
+                                        INSERT INTO core.validation_result (
+                                            version_id, rule_code, severity, passed,
+                                            expected, actual, delta, message
+                                        )
+                                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                                        """,
+                                        (
+                                            version_id,
+                                            chk.rule_code,
+                                            chk.severity,
+                                            chk.passed,
+                                            chk.expected,
+                                            chk.actual,
+                                            chk.delta,
+                                            chk.message,
+                                        ),
+                                    )
+                                wconn.commit()
+
+                # Vincolo MCA2: mai auto-pubblicare; transizione solo verso VALIDATED o NEEDS_REVIEW
+                with psycopg.connect(db_url) as wconn, wconn.cursor() as wcur:
+                    wcur.execute(
+                        "UPDATE raw.document_version SET status = %s, pages = %s, has_text_layer = %s WHERE id = %s",
+                        (next_status, cls.page_count, cls.has_text_layer, version_id),
+                    )
+                    wconn.commit()
+
+                processed += 1
+                if next_status == "VALIDATED":
+                    validated += 1
+                else:
+                    needs_review += 1
+            except Exception as exc:  # noqa: BLE001
+                errors += 1
+                print(
+                    f"[WARN] Errore process-pending su version={version_id} (UST {ust_code}): {exc}",
+                    file=sys.stderr,
+                )
+
+    print(
+        f"[ofcl process-pending] Completato: processed={processed}, validated={validated}, "
+        f"needs_review={needs_review}, skipped_pii={skipped_pii}, errors={errors}"
+    )
+    return 0
+
+
+def cmd_golden_bootstrap(args: argparse.Namespace) -> int:
+    """Genera una bozza JSON verificabile a mano per il Golden Set MCA2 a partire da un PDF reale."""
+    import pdfplumber
+
+    pdf_path = Path(args.pdf)
+    if not pdf_path.exists():
+        print(f"[ERRORE] File PDF non trovato: {pdf_path}", file=sys.stderr)
+        return 1
+
+    inspection = inspect_pdf(pdf_path)
+    if not inspection.has_text_layer or inspection.layout_family == "SCAN_IMAGE":
+        print(
+            f"[ERRORE] Il PDF {pdf_path.name} non ha text layer valido ({inspection.layout_family}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    extractor = TableExtractor(inspection.layout_family)
+    with pdfplumber.open(pdf_path) as pdf:
+        rg_cells = extractor.extract_riassunto_generale(pdf, inspection.sections.get("lett_a", []))
+        ind_cells = extractor.extract_indicatori_sel(pdf, inspection.sections.get("lett_o", []))
+        cred_items, cred_totals = extractor.extract_controllo_crediti(
+            pdf, inspection.sections.get("lett_f", [])
+        )
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / f"{inspection.sha256}.json"
+    payload = {
+        "document": {
+            "sha256": inspection.sha256,
+            "filename": pdf_path.name,
+            "ust_code": int(args.ust),
+            "fiscal_year": int(args.year),
+            "doc_type": str(args.doc_type).upper(),
+            "layout_family": inspection.layout_family,
+            "page_count": inspection.page_count,
+            "verified_manually": False,
+        },
+        "riassunto_generale": {
+            k: str(v.amount_chf) for k, v in rg_cells.items() if v.amount_chf is not None
+        },
+        "indicatori_sel": {
+            k: str(v.amount_chf) for k, v in ind_cells.items() if v.amount_chf is not None
+        },
+        "crediti_count": len(cred_items),
+        "crediti_totali": {
+            k: str(v.amount_chf) for k, v in cred_totals.items() if v.amount_chf is not None
+        },
+    }
+    out_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"[OK] Bozza Golden Set generata (verifica a mano prima di committare): {out_file}")
     return 0
 
 
@@ -685,6 +1218,7 @@ def cmd_backfill(args: argparse.Namespace) -> int:
 def cmd_insights(args: argparse.Namespace) -> int:
     """Genera bozze Instagram deterministiche S05-S10 da dati certificati o DB."""
     enforce_corfin_guardrail()
+    strict_db = bool(getattr(args, "strict_db", False))
     municipalities: list[dict[str, Any]] = []
     credits_rows: list[dict[str, Any]] = []
     outlier_rows: list[dict[str, Any]] = []
@@ -699,6 +1233,14 @@ def cmd_insights(args: argparse.Namespace) -> int:
     else:
         db_url = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL")
         if db_url:
+            dns_hint = check_db_connectivity_hint(db_url)
+            if dns_hint:
+                if strict_db:
+                    print(f"[ERRORE] {dns_hint}", file=sys.stderr)
+                    return 1
+                print(f"[WARN] {dns_hint}", file=sys.stderr)
+                return 0
+
             import psycopg
             from psycopg.rows import dict_row
 
@@ -758,7 +1300,12 @@ def cmd_insights(args: argparse.Namespace) -> int:
         out_p = Path(args.output_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(
-            json.dumps([c.to_dict() for c in candidates], indent=2, ensure_ascii=False, default=_json_default),
+            json.dumps(
+                [c.to_dict() for c in candidates],
+                indent=2,
+                ensure_ascii=False,
+                default=_json_default,
+            ),
             encoding="utf-8",
         )
         print(f"Bozze salvate in: {out_p}")
@@ -838,6 +1385,11 @@ def main() -> None:
         action="store_true",
         help="Abilita la cache disco HTML in data/.http_cache per sviluppo/debug",
     )
+    crawl_parser.add_argument(
+        "--strict-db",
+        action="store_true",
+        help="Fail-fast (exit 1) se DATABASE_URL è assente o irraggiungibile",
+    )
 
     # Subcommand: inspect-pdf
     inspect_parser = subparsers.add_parser(
@@ -880,12 +1432,59 @@ def main() -> None:
         "--output-json", type=str, default=None, help="Salva output in formato JSON"
     )
 
+    # Subcommand: process-pending
+    pending_parser = subparsers.add_parser(
+        "process-pending",
+        help="Processa batch PDF DOWNLOADED (classify + extract + validate -> NEEDS_REVIEW/VALIDATED)",
+    )
+    pending_parser.add_argument(
+        "--limit", type=int, default=25, help="Numero massimo di versioni da processare (default: 25)"
+    )
+    pending_parser.add_argument(
+        "--strict-db",
+        action="store_true",
+        help="Fail-fast (exit 1) se DATABASE_URL è assente o irraggiungibile",
+    )
+
+    # Subcommand: golden-bootstrap
+    golden_parser = subparsers.add_parser(
+        "golden-bootstrap",
+        help="Genera bozza JSON Golden Set (expected/<sha256>.json) da verificare a mano",
+    )
+    golden_parser.add_argument("--pdf", required=True, help="Percorso del file PDF")
+    golden_parser.add_argument("--ust", required=True, type=int, help="Codice UST del Comune")
+    golden_parser.add_argument("--year", required=True, type=int, help="Anno fiscale")
+    golden_parser.add_argument(
+        "--doc-type", default="CONSUNTIVO", help="Tipo documento (CONSUNTIVO o PREVENTIVO)"
+    )
+    golden_parser.add_argument(
+        "--out-dir",
+        default="tests/golden/expected",
+        help="Directory di output per il JSON atteso",
+    )
+
     # Subcommand: export-opendata
     export_parser = subparsers.add_parser(
         "export-opendata", help="Generazione pacchetti Open Data (CSV, Parquet, Frictionless)"
     )
     export_parser.add_argument(
         "--out-dir", type=str, default="data/opendata", help="Directory di destinazione export"
+    )
+    export_parser.add_argument(
+        "--upload-r2",
+        action="store_true",
+        help="Carica i file generati sul bucket Cloudflare R2 (opendata/latest/)",
+    )
+    export_parser.add_argument(
+        "--r2-prefix",
+        type=str,
+        default="opendata/latest",
+        help="Prefisso chiave su R2 (default: opendata/latest)",
+    )
+    export_parser.add_argument(
+        "--strict-r2",
+        action="store_true",
+        help="Fallisce con exit 1 se --upload-r2 non riesce",
     )
 
     # Subcommand: backfill
@@ -928,6 +1527,11 @@ def main() -> None:
         "--db", action="store_true", help="Inserisce nuove bozze in core.social_post_draft"
     )
     insights_parser.add_argument(
+        "--strict-db",
+        action="store_true",
+        help="Fail-fast (exit 1) se DATABASE_URL non risolve",
+    )
+    insights_parser.add_argument(
         "--polish-ai",
         action="store_true",
         help="Rifinisce i testi tramite LLM se OPENAI_API_KEY è configurata",
@@ -943,6 +1547,10 @@ def main() -> None:
         sys.exit(cmd_extract(args))
     elif args.subcommand == "validate":
         sys.exit(cmd_validate(args))
+    elif args.subcommand == "process-pending":
+        sys.exit(cmd_process_pending(args))
+    elif args.subcommand == "golden-bootstrap":
+        sys.exit(cmd_golden_bootstrap(args))
     elif args.subcommand == "export-opendata":
         sys.exit(cmd_export_opendata(args))
     elif args.subcommand == "backfill":

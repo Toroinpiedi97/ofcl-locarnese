@@ -290,3 +290,13 @@ def test_extract_multicolumn_natura_and_dicasteri_synthetic() -> None:
     assert dic_0_ricavo.amount_chf == Decimal("50000.00")
     dic_011 = next(i for i in dic_items if i.function_code == "011")
     assert dic_011.amount_chf == Decimal("120000.00")
+
+
+def test_all_three_layout_families_load_and_validate() -> None:
+    for family in ("GECOTI_V3", "CRYSTAL_REPORTS", "GENERIC_GRID"):
+        extractor = TableExtractor(family)
+        assert extractor.layout.layout_family == family
+        assert extractor.layout.rg_config.get_column("consuntivo_t") is not None
+        assert len(extractor.layout.sel_config.indicators) == 8
+        assert len(extractor.layout.cc_config.summary_rows) >= 4
+

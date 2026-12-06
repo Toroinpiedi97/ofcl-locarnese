@@ -49,6 +49,9 @@ test.describe("Pagine di Trasparenza, Metodologia e Stato Piattaforma", () => {
     await expect(page.getByText("19 / 19 Connettori Attivi")).toBeVisible();
     await expect(page.getByText("19 / 19 PASS")).toBeVisible();
     await expect(page.getByText("C-13 PASS").first()).toBeVisible();
+    await expect(page.getByText("Cugnasco-Gerra")).toBeVisible();
+    await expect(page.getByText("(5138)")).toBeVisible();
+    await expect(page.getByText("Joomla (jDownloads)")).toBeVisible();
   });
 
   test("Changelog Dati (/changelog-dati): registro cronologico e release v2026.11.0", async ({
@@ -57,7 +60,8 @@ test.describe("Pagine di Trasparenza, Metodologia e Stato Piattaforma", () => {
     await page.goto("/changelog-dati");
 
     await expect(page.locator("h1")).toContainText("Changelog Dati & Cronologia Rilasci");
-    await expect(page.getByText("data-v2026.11.0")).toBeVisible();
+    await expect(page.getByText("Registro Live Pubblicazioni & Rettifiche Contabili")).toBeVisible();
+    await expect(page.getByText("data-v2026.11.0").first()).toBeVisible();
     await expect(page.getByText("ATTUALE")).toBeVisible();
   });
 });
