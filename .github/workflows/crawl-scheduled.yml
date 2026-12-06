@@ -67,7 +67,7 @@ jobs:
           PY
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
